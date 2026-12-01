@@ -1,0 +1,154 @@
+name: nightly-image
+
+# Fork-only. When autobrr/autobrr has new commits on master, replays this fork's own commits
+# on top of it, builds the image from the repo Dockerfile and pushes `latest` (linux/amd64)
+# to Docker Hub. Nothing is built when upstream has not changed since the last successful push;
+# the last built upstream commit is recorded in a built-<sha> tag.
+#
+# This file lives on the fork's default branch (master), which is upstream master plus the fork's commits.
+# Required repository secrets: DOCKERHUB_USERNAME, DOCKERHUB_TOKEN
+
+on:
+  schedule:
+    - cron: "47 2 * * *"
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Build even if upstream has no new commits"
+        type: boolean
+        default: false
+      push:
+        description: "Push the image to Docker Hub (disable for a dry run)"
+        type: boolean
+        default: true
+
+concurrency:
+  group: nightly-image
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: autobrr/autobrr
+  UPSTREAM_BRANCH: master
+  IMAGE: tyizqmr93eypp/autobrr
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    if: ${{ github.repository != 'autobrr/autobrr' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+      sha: ${{ steps.check.outputs.sha }}
+    steps:
+      - name: Check upstream for changes
+        id: check
+        shell: bash
+        env:
+          FORCE: ${{ inputs.force }}
+        run: |
+          sha=$(git ls-remote "https://github.com/${UPSTREAM_REPO}.git" "refs/heads/${UPSTREAM_BRANCH}" | cut -f1)
+
+          if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Could not read ${UPSTREAM_REPO}@${UPSTREAM_BRANCH}, got '${sha}'"
+            exit 1
+          fi
+
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+          if [ "$FORCE" != "true" ] && git ls-remote --exit-code --tags "https://github.com/${GITHUB_REPOSITORY}.git" "refs/tags/built-${sha}" > /dev/null 2>&1; then
+            echo "${UPSTREAM_REPO}@${sha} is already built, nothing to do"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Building ${UPSTREAM_REPO}@${sha}"
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check
+    if: ${{ needs.check.outputs.build == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      UPSTREAM_SHA: ${{ needs.check.outputs.sha }}
+      # Scheduled runs always push
+      PUSH: ${{ github.event_name == 'schedule' || inputs.push }}
+    steps:
+      - name: Check out
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Replay fork commits onto upstream
+        id: rebase
+        shell: bash
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch --tags upstream "$UPSTREAM_BRANCH"
+
+          # Pin to the commit the check job saw, even if upstream moved since
+          if ! git rebase "$UPSTREAM_SHA"; then
+            git rebase --abort
+            echo "::error::Rebasing this fork onto ${UPSTREAM_REPO}@${UPSTREAM_SHA} has conflicts, resolve them manually"
+            exit 1
+          fi
+
+          echo "version=$(git describe --tags --abbrev=0 "$UPSTREAM_SHA")" >> "$GITHUB_OUTPUT"
+
+      - name: Build image
+        shell: bash
+        env:
+          VERSION: ${{ steps.rebase.outputs.version }}
+        run: |
+          docker build --pull \
+            --platform linux/amd64 \
+            --build-arg VERSION="${VERSION}-${UPSTREAM_SHA:0:7}" \
+            --build-arg REVISION="$UPSTREAM_SHA" \
+            --build-arg BUILDTIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+            -t "$IMAGE:latest" .
+
+      - name: Smoke test
+        shell: bash
+        run: |
+          docker run -d --name autobrr-smoke -p 7474:7474 "$IMAGE:latest"
+
+          for i in $(seq 1 30); do
+            if curl -fsS http://localhost:7474/api/healthz/liveness; then
+              echo
+              exit 0
+            fi
+            sleep 2
+          done
+
+          echo "::error::autobrr did not answer the liveness check"
+          docker logs autobrr-smoke
+          exit 1
+
+      - name: Log in to Docker Hub
+        if: ${{ env.PUSH == 'true' }}
+        shell: bash
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: echo "$DOCKERHUB_TOKEN" | docker login --username "$DOCKERHUB_USERNAME" --password-stdin
+
+      - name: Push image
+        if: ${{ env.PUSH == 'true' }}
+        run: docker push "$IMAGE:latest"
+
+      - name: Record built upstream commit
+        if: ${{ env.PUSH == 'true' }}
+        shell: bash
+        run: |
+          git tag "built-$UPSTREAM_SHA"
+          git push origin "refs/tags/built-$UPSTREAM_SHA"
+
+          # Only the latest marker is needed
+          git ls-remote --tags origin 'refs/tags/built-*' | cut -f2 | grep -v "built-$UPSTREAM_SHA" | while read -r ref; do
+            git push origin ":$ref"
+          done || true
